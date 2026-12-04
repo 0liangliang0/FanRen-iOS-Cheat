@@ -96,6 +96,8 @@ jobs:
           buildName: ${{ env.BUILD_NAME }}
           buildsPath: build
           cacheUnityInstallationOnMac: true
+          # 注入补丁后工作区是 dirty 的，禁用语义版本检查，否则报 "Branch is dirty"
+          versioning: None
 
       # ---------- 7. 用 xcodebuild 导出未签名 .app ----------
       - name: Build unsigned .app (no code signing)
