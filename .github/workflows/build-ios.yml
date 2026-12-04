@@ -32,9 +32,9 @@ env:
 
 jobs:
   build:
-    # macOS runner 提供 Xcode（xcodebuild 打包必需）
-    # 若你有自托管 macOS runner（如 xcode-27），改成 runs-on: xcode-27
-    runs-on: macos-14
+    # 使用你已验证的自托管 macOS runner（xcode-27），不消耗 GitHub macOS 分钟数。
+    # 若该 runner 离线，可临时改回 runs-on: macos-14（需账户有 macOS 额度）。
+    runs-on: xcode-27
     timeout-minutes: 180
 
     steps:
