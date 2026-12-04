@@ -4,28 +4,36 @@ name: Build FanRen Unsigned IPA (with Cheat Menu)
 # 触发方式：手动 workflow_dispatch（避免每次 push 都跑耗时的 Unity 编译）。
 #
 # ===== 使用前必读 =====
-# 1. Unity 编译需要许可证。请在仓库 Settings -> Secrets and variables -> Actions
-#    添加 secret:  UNITY_LICENSE  （Unity Personal 免费许可证文件 .ulf 的完整文本）
-#    获取方法：Unity Hub 登录账号 -> 激活 Personal 许可证 -> 生成 license 文件。
-# 2. 本 workflow 使用 game-ci/unity-builder 官方镜像编译 iOS，
-#    再用 xcodebuild 导出未签名 IPA，最后 Release 发布供下载自签。
-# 3. 首次编译较慢（Unity 导入 + IL2CPP），请耐心等待。
+# 1. 需要 Unity 许可证。请在仓库 Settings -> Secrets and variables -> Actions 添加：
+#    - UNITY_LICENSE  （必需，Unity Personal 许可证 .ulf 文件的完整文本）
+#    - UNITY_EMAIL    （推荐，Unity 账号邮箱）
+#    - UNITY_PASSWORD （推荐，Unity 账号密码，建议纯字母数字避免特殊字符）
+# 2. 原工程版本是 2021.3.15f1c1（中国区版本带 c1 后缀）。
+#    若 game-ci 找不到该版本，把下方 UNITY_VERSION 改成 2021.3.15f1（国际版），
+#    或改用已安装该版本的自托管 macOS runner。
+# 3. 本 workflow 用 game-ci 导出 Xcode 工程，再用 xcodebuild 生成未签名 IPA，
+#    最后发布到 Release 供下载自签。
 
 on:
   workflow_dispatch:
+    inputs:
+      unity_version:
+        description: 'Unity 版本（留空则用 2021.3.15f1c1）'
+        required: false
+        default: '2021.3.15f1c1'
 
 permissions:
   contents: write
 
 env:
-  UNITY_VERSION: "2021.3.15f1c1"
+  UNITY_VERSION: ${{ github.event.inputs.unity_version || '2021.3.15f1c1' }}
   PROJECT_PATH: FanRen
   BUILD_NAME: FanRenCheat
 
 jobs:
   build:
-    # Unity iOS 构建建议在 macOS runner 上进行（xcodebuild 打包需要 macOS）
-    # 若你有自托管 macOS runner（如 xcode-27），把 runs-on 改成对应标签即可
+    # macOS runner 提供 Xcode（xcodebuild 打包必需）
+    # 若你有自托管 macOS runner（如 xcode-27），改成 runs-on: xcode-27
     runs-on: macos-14
     timeout-minutes: 180
 
@@ -61,7 +69,7 @@ jobs:
             cp -f "$PROJECT_PATH/FanRenData/originData.db" "$PROJECT_PATH/Assets/StreamingAssets/FanRenData/originData.db"
             echo "已拷贝 originData.db 到 StreamingAssets"
           else
-            echo "::warning::未找到 FanRenData/originData.db，请确认原仓库包含该数据库"
+            echo "::warning::未找到 FanRenData/originData.db"
           fi
 
       # ---------- 5. 缓存 Unity Library 加速后续构建 ----------
@@ -75,24 +83,30 @@ jobs:
             Library-FanRen-
 
       # ---------- 6. 用 Unity 构建 Xcode 工程 ----------
-      # game-ci/unity-builder 支持 iOS target，产出 Xcode 项目目录。
       - name: Build Xcode project with Unity
         uses: game-ci/unity-builder@v4
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         with:
           projectPath: ${{ env.PROJECT_PATH }}
           unityVersion: ${{ env.UNITY_VERSION }}
           targetPlatform: iOS
           buildName: ${{ env.BUILD_NAME }}
           buildsPath: build
+          cacheUnityInstallationOnMac: true
 
       # ---------- 7. 用 xcodebuild 导出未签名 .app ----------
       - name: Build unsigned .app (no code signing)
         run: |
-          XCODE_PROJ=$(find build -maxdepth 3 -name "Unity-iPhone.xcodeproj" -type d | head -n 1)
+          XCODE_PROJ=$(find build -name "Unity-iPhone.xcodeproj" -type d | head -n 1)
           echo "XCODE_PROJ=$XCODE_PROJ"
-          if [ -z "$XCODE_PROJ" ]; then echo "::error::Unity-iPhone.xcodeproj not found"; exit 1; fi
+          if [ -z "$XCODE_PROJ" ]; then
+            echo "::error::Unity-iPhone.xcodeproj not found. Build tree:"
+            find build -maxdepth 4 -type d | head -50
+            exit 1
+          fi
           xcodebuild -project "$XCODE_PROJ" \
             -scheme Unity-iPhone \
             -configuration Release \
@@ -117,7 +131,7 @@ jobs:
           zip -qry FanRenCheat-unsigned.ipa Payload
           ls -lh FanRenCheat-unsigned.ipa
 
-      # ---------- 9. 上传到 Actions Artifact（无需 Release 也能下） ----------
+      # ---------- 9. 上传到 Actions Artifact ----------
       - name: Upload IPA as artifact
         uses: actions/upload-artifact@v4
         with:
@@ -142,7 +156,6 @@ jobs:
             未签名 IPA 无法直接安装到未越狱 iPhone，请自行签名：
             - 个人自签：AltStore / Sideloadly / 爱思助手（7 天有效）
             - 巨魔商店：TrollStore 永久安装（需支持系统版本）
-            - 企业签名/超级签名：按你的渠道操作
 
             构建时间：${{ github.event.head_commit.timestamp }}
             仅用于个人学习娱乐，请勿商业分发。
