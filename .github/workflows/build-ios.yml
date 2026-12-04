@@ -1,0 +1,151 @@
+name: Build FanRen Unsigned IPA (with Cheat Menu)
+
+# 云端编译《凡人修仙传》FanRen 为未签名 IPA，内置悬浮面板修改器。
+# 触发方式：手动 workflow_dispatch（避免每次 push 都跑耗时的 Unity 编译）。
+#
+# ===== 使用前必读 =====
+# 1. Unity 编译需要许可证。请在仓库 Settings -> Secrets and variables -> Actions
+#    添加 secret:  UNITY_LICENSE  （Unity Personal 免费许可证文件 .ulf 的完整文本）
+#    获取方法：Unity Hub 登录账号 -> 激活 Personal 许可证 -> 生成 license 文件。
+# 2. 本 workflow 使用 game-ci/unity-builder 官方镜像编译 iOS，
+#    再用 xcodebuild 导出未签名 IPA，最后 Release 发布供下载自签。
+# 3. 首次编译较慢（Unity 导入 + IL2CPP），请耐心等待。
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UNITY_VERSION: "2021.3.15f1c1"
+  PROJECT_PATH: FanRen
+  BUILD_NAME: FanRenCheat
+
+jobs:
+  build:
+    # Unity iOS 构建建议在 macOS runner 上进行（xcodebuild 打包需要 macOS）
+    # 若你有自托管 macOS runner（如 xcode-27），把 runs-on 改成对应标签即可
+    runs-on: macos-14
+    timeout-minutes: 180
+
+    steps:
+      # ---------- 1. 拉取本仓库（含 patches 与 workflow） ----------
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      # ---------- 2. 拉取原版 FanRen 工程 ----------
+      - name: Checkout FanRen source
+        uses: actions/checkout@v4
+        with:
+          repository: MyUnityStudy/FanRen
+          ref: master
+          path: ${{ env.PROJECT_PATH }}
+          lfs: true
+
+      # ---------- 3. 注入修改器与 iOS 路径补丁 ----------
+      - name: Inject cheat scripts into Unity project
+        run: |
+          cp -f builder/patches/Assets/Script/CheatMenu.cs    "$PROJECT_PATH/Assets/Script/CheatMenu.cs"
+          cp -f builder/patches/Assets/Script/IOSDbPathFix.cs "$PROJECT_PATH/Assets/Script/IOSDbPathFix.cs"
+          echo "已注入修改器脚本："
+          ls -l "$PROJECT_PATH/Assets/Script/CheatMenu.cs" "$PROJECT_PATH/Assets/Script/IOSDbPathFix.cs"
+
+      # ---------- 4. 准备初始数据库到 StreamingAssets（供 iOS 首次启动拷贝） ----------
+      - name: Prepare initial database for iOS
+        run: |
+          mkdir -p "$PROJECT_PATH/Assets/StreamingAssets/FanRenData"
+          if [ -f "$PROJECT_PATH/FanRenData/originData.db" ]; then
+            cp -f "$PROJECT_PATH/FanRenData/originData.db" "$PROJECT_PATH/Assets/StreamingAssets/FanRenData/originData.db"
+            echo "已拷贝 originData.db 到 StreamingAssets"
+          else
+            echo "::warning::未找到 FanRenData/originData.db，请确认原仓库包含该数据库"
+          fi
+
+      # ---------- 5. 缓存 Unity Library 加速后续构建 ----------
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PROJECT_PATH }}/Library
+          key: Library-FanRen-${{ env.UNITY_VERSION }}-iOS-${{ hashFiles(format('{0}/Assets/**/*', env.PROJECT_PATH)) }}
+          restore-keys: |
+            Library-FanRen-${{ env.UNITY_VERSION }}-iOS-
+            Library-FanRen-
+
+      # ---------- 6. 用 Unity 构建 Xcode 工程 ----------
+      # game-ci/unity-builder 支持 iOS target，产出 Xcode 项目目录。
+      - name: Build Xcode project with Unity
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+        with:
+          projectPath: ${{ env.PROJECT_PATH }}
+          unityVersion: ${{ env.UNITY_VERSION }}
+          targetPlatform: iOS
+          buildName: ${{ env.BUILD_NAME }}
+          buildsPath: build
+
+      # ---------- 7. 用 xcodebuild 导出未签名 .app ----------
+      - name: Build unsigned .app (no code signing)
+        run: |
+          XCODE_PROJ=$(find build -maxdepth 3 -name "Unity-iPhone.xcodeproj" -type d | head -n 1)
+          echo "XCODE_PROJ=$XCODE_PROJ"
+          if [ -z "$XCODE_PROJ" ]; then echo "::error::Unity-iPhone.xcodeproj not found"; exit 1; fi
+          xcodebuild -project "$XCODE_PROJ" \
+            -scheme Unity-iPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath derivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIED="" \
+            build
+          APP_PATH=$(find derivedData -name "Unity-iPhone.app" -type d | head -n 1)
+          echo "APP_PATH=$APP_PATH"
+          if [ -z "$APP_PATH" ]; then echo "::error::Unity-iPhone.app not found"; exit 1; fi
+          echo "APP_PATH=$APP_PATH" >> $GITHUB_ENV
+
+      # ---------- 8. 打包为未签名 IPA ----------
+      - name: Package unsigned IPA
+        run: |
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/FanRenCheat.app
+          zip -qry FanRenCheat-unsigned.ipa Payload
+          ls -lh FanRenCheat-unsigned.ipa
+
+      # ---------- 9. 上传到 Actions Artifact（无需 Release 也能下） ----------
+      - name: Upload IPA as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FanRenCheat-unsigned-ipa
+          path: FanRenCheat-unsigned.ipa
+          retention-days: 30
+
+      # ---------- 10. 创建 Release 发布 IPA ----------
+      - name: Create Release and upload IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fanren-ipa-latest
+          name: 凡人修仙传 FanRen · 未签名 IPA（含修改器）
+          body: |
+            云端自动构建的未签名 IPA，内置悬浮面板修改器。
+
+            ## 包含功能
+            - 无限资源 / 角色无敌 / 一击必杀 / 快速升级
+            - iOS 存档路径修复（可正常存档）
+
+            ## 安装说明
+            未签名 IPA 无法直接安装到未越狱 iPhone，请自行签名：
+            - 个人自签：AltStore / Sideloadly / 爱思助手（7 天有效）
+            - 巨魔商店：TrollStore 永久安装（需支持系统版本）
+            - 企业签名/超级签名：按你的渠道操作
+
+            构建时间：${{ github.event.head_commit.timestamp }}
+            仅用于个人学习娱乐，请勿商业分发。
+          files: FanRenCheat-unsigned.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
